@@ -22,7 +22,7 @@ header h1{font-family:var(--f-text);font-size:17px;margin:0;font-weight:700;lett
 /* スクロールする箱は横書きのまま（縦書きの箱をスクロールさせると iPhone・iPad が位置を 0＝先頭へ書き換えた）。中の #sheet を縦書きにする。
    原稿が画面より短いときは右に寄せる（margin-left:auto。はみ出すときは 0 になり、左から右へ普通にスクロールできる） */
 #canvas{flex:1;min-height:0;display:flex;overflow-x:auto;overflow-y:hidden;
-  -webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+  -webkit-overflow-scrolling:touch;overscroll-behavior:none} /* 端でゴムのように跳ね返らせない */
 #sheet{flex:none;margin-left:auto;writing-mode:vertical-rl;box-sizing:border-box;
   padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
 .blk,.div{position:relative;border-radius:6px;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
@@ -201,9 +201,9 @@ header{padding-top:calc(10px + env(safe-area-inset-top,0px))}
 #bar{padding-bottom:calc(12px + env(safe-area-inset-bottom,0px))}
 /* 上の線はタップ・なぞりで移動できる */
 #pos{touch-action:none;cursor:pointer;-webkit-user-select:none;user-select:none}
-/* 押せる範囲を、見た目はそのままで線の下へ広げる（カードの上の余白にかぶる程度） */
-#pos{position:relative;z-index:5}
-#pos::after{content:'';position:absolute;left:0;right:0;top:100%;height:16px}
+/* 押せる範囲を、見た目はそのままで線の下へ少し広げる。カードの上端までにする（16px ではカードのつまみに重なり、動かそうとして暴発した） */
+#pos{position:relative;z-index:5;contain:layout style}
+#pos::after{content:'';position:absolute;left:0;right:0;top:100%;height:6px}
 /* なぞっている間だけ出す、大きなページ番号 */
 #pos-big{position:fixed;left:50%;top:calc(env(safe-area-inset-top,0px) + 56px);transform:translateX(-50%);z-index:30;pointer-events:none;
   padding:6px 18px;border-radius:12px;background:var(--accent);color:var(--accent-fg);font-size:28px;font-weight:700;font-variant-numeric:tabular-nums;

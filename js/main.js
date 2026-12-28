@@ -1,12 +1,12 @@
 // 起動と、一覧⇔編集の切り替え
-import { $, toast, applyTheme, getTheme } from './ui.js?v=54';
+import { $, toast, applyTheme, getTheme } from './ui.js?v=55';
 applyTheme(getTheme());
-import * as db from './db.js?v=54';
-import { openEditor, closeEditor, setOnBack, currentDoc, currentFolder, reloadEditor, flushSave, SAMPLE, SAMPLE_CAST } from './editor.js?v=54';
-import { initList, renderList, newDoc } from './list.js?v=54';
-import * as sync from './sync.js?v=54';
-import { finishSignIn } from './dropbox.js?v=54';
-import { setTitle } from './textfile.js?v=54';
+import * as db from './db.js?v=55';
+import { openEditor, closeEditor, setOnBack, currentDoc, currentFolder, reloadEditor, flushSave, SAMPLE, SAMPLE_CAST } from './editor.js?v=55';
+import { initList, renderList, newDoc } from './list.js?v=55';
+import * as sync from './sync.js?v=55';
+import { finishSignIn } from './dropbox.js?v=55';
+import { setTitle } from './textfile.js?v=55';
 
 const state = { folders: [], docs: [] };
 
@@ -133,4 +133,7 @@ if ('serviceWorker' in navigator && isSecureContext && location.hostname !== 'lo
 
 // iOS Safari はページの指定を無視してピンチで拡大することがあるので、拡大の操作そのものを止める
 ['gesturestart', 'gesturechange', 'gestureend'].forEach(t => document.addEventListener(t, e => e.preventDefault(), { passive: false }));
-document.addEventListener('touchmove', e => { if (e.touches && e.touches.length > 1) e.preventDefault(); }, { passive: false });
+// 指2本のときだけ付ける（いつも付けておくと、1本指のスワイプもブラウザが返事を待って引っかかる）
+const noPinch = e => { if (e.touches && e.touches.length > 1) e.preventDefault(); };
+document.addEventListener('touchstart', e => { if (e.touches.length > 1) document.addEventListener('touchmove', noPinch, { passive: false }); }, { passive: true });
+['touchend', 'touchcancel'].forEach(t => document.addEventListener(t, e => { if (e.touches.length < 2) document.removeEventListener('touchmove', noPinch); }, { passive: true }));

@@ -1,9 +1,9 @@
 // 原稿の編集画面。docs/tategaki-prototype.html の挙動をもとに、実機確認で変えた点を反映したもの（仕様書 5-2）。
 // 保存は IndexedDB に .txt 形式で、キャラ表は作品フォルダごと。
-import { $, esc, btn, toast, closeLayer, bgClose, spacer, themeButtons } from './ui.js?v=54';
-import { parseDoc, parseBody, serializeDoc, docStats, findCast, findSpeaker, newGuest, pickColor, COLORS, splitParas } from './textfile.js?v=54';
-import * as db from './db.js?v=54';
-import * as sync from './sync.js?v=54';
+import { $, esc, btn, toast, closeLayer, bgClose, spacer, themeButtons } from './ui.js?v=55';
+import { parseDoc, parseBody, serializeDoc, docStats, findCast, findSpeaker, newGuest, pickColor, COLORS, splitParas } from './textfile.js?v=55';
+import * as db from './db.js?v=55';
+import * as sync from './sync.js?v=55';
 
 export const SAMPLE_CAST = [{ id: 'c1', name: '後輩', color: COLORS[1] }, { id: 'c2', name: '先輩', color: COLORS[0] }];
 export const SAMPLE = [
@@ -80,7 +80,7 @@ export function openEditor(doc, folder) {
   st = { items: p.items.map(mk), cast: folder.cast, guests: p.guests };
   sel = new Set(); undo.length = 0; redo.length = 0; editing = null; lock = null; g = null;
   active = true; closeLayer(); closePop();
-  allowJumpFor(500); render(); putSL(0); lastSl = 0;
+  stopCoast(); hold = null; allowJumpFor(500); render(); putSL(0); lastSl = 0;
   if (p.added) save();
 }
 export function closeEditor() {
@@ -108,7 +108,13 @@ const setSL = v => { putSL(v); lastSl = getSL(); }; // アプリが動かした�
 // 書き出し（右端）から数えた位置を保つよう、覚えている位置へ合わせ直す
 let sheetW = 0;
 new ResizeObserver(() => {
-  const w = sheet.offsetWidth; if (w === sheetW) return; sheetW = w;
+  const w = sheet.offsetWidth; if (w === sheetW) return; const old = sheetW; sheetW = w;
+  // スワイプ中は覚えている位置が少し古いので、そこへ戻さず、幅が変わった分だけずらす（もう合わせ済みなら何もしない）
+  if (active && ((fingerDown && fingerMoved) || coasting)) {
+    const off = getSL() - lastSl, dw = w - old;
+    if (Math.abs(off + dw) < Math.abs(off)) { cv.scrollLeft += dw; lastSl = getSL(); }
+    return;
+  }
   if (active && Math.abs(getSL() - lastSl) > 1) putSL(lastSl);
 }).observe(sheet);
 
@@ -135,7 +141,7 @@ function render() {
   putSL(sl); lastSl = getSL();
   const ta = $('inl');
   if (ta) { ta.value = st.items[idx(editing.id)].text; fitTa(); }
-  posTicks = null; drawPos();
+  posTicks = null; drawPos(); drawSync();
   if (ta) {
     ta.focus({ preventScroll: true }); ta.setSelectionRange(ta.value.length, ta.value.length);
     ta.addEventListener('input', onType); ta.addEventListener('keydown', onKey);
@@ -320,6 +326,7 @@ function startEdit(id, isNew = false, before) {
   // 書いている途中で別のセリフに移るときは、書いていたほうを先に確定する（しないと書いた分が消える）
   if (editing && editing.id !== id) applyEdit();
   if (before === undefined) before = snap();
+  stopCoast(); // 書き始めたら、直前のスワイプの続きとはみなさない（iOS の勝手な移動を見逃さないため）
   sel.clear(); editing = { id, before, isNew, dirty: false }; lock = null; render();
   lock = { dx: editDx() }; keepVisible();
   requestAnimationFrame(() => { pin(); keepVisible(); });
@@ -350,7 +357,7 @@ function applyEdit() {
 // 書き終えた直後は、入力欄がなくなったりキーボードが閉じたりして iOS がスクロール位置を勝手に戻すことがある。
 // 1.5秒の間は、指で動かしていないのに位置が変わったら、書き終えたときの位置に戻す（セリフを引き寄せたりはしない）
 let hold = null;
-function finishEdit() { if (!editing) return; applyEdit(); render(); hold = { v: getSL(), until: Date.now() + 1500 }; }
+function finishEdit() { if (!editing) return; stopCoast(); applyEdit(); render(); hold = { v: getSL(), until: Date.now() + 1500 }; }
 function nextSerifu() { if (!editing) return; const last = applyEdit(); const before = snap(); const it = mk({ type: 'line' }); st.items.splice(last + 1, 0, it); startEdit(it.id, true, before); }
 
 /* ---- キャラ表 ---- */
@@ -574,16 +581,20 @@ cv.addEventListener('scroll', () => { if (!$('pop-g')) closePop(); }); // ゲス
 /* ---- 上の細い位置表示 ----
    線全体＝原稿全体（右が書き出し）。濃い部分＝いま画面に見えている範囲。目盛り＝ページの区切り。右に今のページ番号 */
 let posTicks = null, posRaf = 0;
-// 上の線をタップするとそこへ飛ぶ。なぞると原稿の中をすばやく移動できる（線の右端が書き出し）
-let posDrag = false;
+// 上の線をタップするとそこへ飛ぶ。なぞると原稿の中をすばやく移動できる（線の右端が書き出し）。
+// 触れただけでは動かさない（触れた瞬間に飛ぶ形だと、カードを動かそうとしたときや画面の端に触れたときに暴発した）。
+//  ・タップ：指を離したときに飛ぶ　・なぞる：横に POS_SLOP 動いてから、今いる所を起点に動かした分だけ進む　・縦に動いたら何もしない
+let posDrag = null; // { id, x0, y0, t, ratio, moved }
+const POS_SLOP = 8, POS_TAP_MS = 600;
 const SNAP_PX = 14; // 線の上で目盛りからこれだけ近ければ、そのページの頭へ吸い付く（画面上の距離）
-function posJump(x) {
-  const tr = $('pos').querySelector('.track').getBoundingClientRect(); if (!tr.width) return;
-  const ratio = Math.min(1, Math.max(0, (tr.right - x) / tr.width)), W = cv.scrollWidth;
+const posTrack = () => $('pos').querySelector('.track').getBoundingClientRect();
+function posJump(r) { // r：線の右端（書き出し）を 0、左端を 1 とした位置
+  const tr = posTrack(); if (!tr.width) return;
+  const ratio = Math.min(1, Math.max(0, r)), W = cv.scrollWidth;
   // 目盛り（区切り）か右端（書き出し）の近くなら、そのページの頭が画面の右端に来るように止める
   const heads = [0, ...(posTicks || [])];
   const near = heads.reduce((b, d, i) => { const dist = Math.abs(ratio - d / W) * tr.width; return dist < SNAP_PX && (!b || dist < b.dist) ? { d, dist, i } : b; }, null);
-  allowJumpFor(400);
+  allowJumpFor(400); hold = null;
   setSL(near ? -Math.max(0, near.d - 12) : -(ratio * W - cv.clientWidth / 2)); lastSl = getSL();
   if (lock) lock.dx = editDx();
   drawPosNow();
@@ -597,9 +608,27 @@ function posBig(on, label) {
   if (!el) { el = document.createElement('div'); el.id = 'pos-big'; el.setAttribute('aria-hidden', 'true'); document.body.appendChild(el); }
   el.textContent = label || $('pos').querySelector('.pg').textContent.split(' /')[0]; el.classList.toggle('on', !!el.textContent);
 }
-$('pos').addEventListener('pointerdown', e => { if (!active) return; e.preventDefault(); posDrag = true; try { $('pos').setPointerCapture(e.pointerId); } catch (_) { } posJump(e.clientX); });
-$('pos').addEventListener('pointermove', e => { if (posDrag) posJump(e.clientX); });
-['pointerup', 'pointercancel', 'lostpointercapture'].forEach(t => $('pos').addEventListener(t, () => { posDrag = false; setTimeout(() => { if (!posDrag) posBig(false); }, 350); }));
+$('pos').addEventListener('pointerdown', e => {
+  if (!active || !e.isPrimary || e.button > 0) return; e.preventDefault();
+  posDrag = { id: e.pointerId, x0: e.clientX, y0: e.clientY, t: Date.now(), ratio: (cv.clientWidth / 2 - getSL()) / cv.scrollWidth, moved: false };
+  try { $('pos').setPointerCapture(e.pointerId); } catch (_) { }
+});
+$('pos').addEventListener('pointermove', e => {
+  const d = posDrag; if (!d || e.pointerId !== d.id) return;
+  const dx = e.clientX - d.x0, dy = e.clientY - d.y0;
+  if (!d.moved) {
+    if (Math.abs(dy) > POS_SLOP && Math.abs(dy) > Math.abs(dx)) { posDrag = null; return; } // 縦の動き（通知を下ろすなど）
+    if (Math.abs(dx) <= POS_SLOP) return;
+    d.moved = true; d.x0 += Math.sign(dx) * POS_SLOP;
+  }
+  posJump(d.ratio - (e.clientX - d.x0) / (posTrack().width || 1));
+});
+const posEnd = e => {
+  const d = posDrag; if (!d || e.pointerId !== d.id) return; posDrag = null;
+  if (e.type === 'pointerup' && !d.moved && Date.now() - d.t < POS_TAP_MS) { const tr = posTrack(); posJump((tr.right - e.clientX) / (tr.width || 1)); }
+  setTimeout(() => { if (!posDrag) posBig(false); }, 350);
+};
+['pointerup', 'pointercancel', 'lostpointercapture'].forEach(t => $('pos').addEventListener(t, posEnd));
 sync.onChange(() => { if (active) drawSync(); });
 function drawPos() {
   if (posRaf) return;
@@ -615,11 +644,12 @@ function drawPosNow() {
     box.querySelector('.track').innerHTML = '<i class="thumb"></i>' + posTicks.map(d => `<b style="right:${(d / W * 100).toFixed(2)}%"></b>`).join('');
   }
   const th = box.querySelector('.thumb');
-  th.style.right = (from / W * 100).toFixed(2) + '%'; th.style.width = Math.max(2, V / W * 100).toFixed(2) + '%';
+  // スクロール中は毎回ここを通るので、変わったものだけ書き換える
+  const put = (o, k, v) => { if (o[k] !== v) o[k] = v; };
+  put(th.style, 'right', +(from / W * 100).toFixed(2) + '%'); put(th.style, 'width', +Math.max(2, V / W * 100).toFixed(2) + '%');
   const mid = from + V / 2, n = posTicks.filter(d => d <= mid).length;
   const lead = leadPage(), total = posTicks.length + lead; // 最初の区切りより前にセリフがあれば、そこが P1
-  box.querySelector('.pg').textContent = posTicks.length ? `P${Math.max(1, n + lead)} / ${total}` : '';
-  drawSync();
+  put(box.querySelector('.pg'), 'textContent', posTicks.length ? `P${Math.max(1, n + lead)} / ${total}` : '');
 }
 // 同期の状態（上の線の右端、ページ番号の横）。Dropbox にログインしていなければ出さない
 const SYNC_LABEL = { synced: '保存済み', pending: '送信待ち', busy: '送信中', offline: 'オフライン・端末に保存済み', conflict: '衝突あり', error: '送信できません' };
@@ -634,23 +664,30 @@ function drawSync() {
    iOS は入力中のカーソルを見せようとして自分でスクロールするが、縦書きではこれを間違えて先頭へ飛ばしたり、端へ詰めたりする。
    「人が動かしている」とみなすのは、指が実際に横へ動いたとき（とその後の惰性）、マウスで押している間、ホイールのときだけ。
    ・書いている間：それ以外のスクロールは全部戻し、書いている枠を画面上の同じ位置に留める
-   ・書いていない間：一度に大きく飛んだときだけ戻す */
+   ・書いていない間：触ってもいないのに、離れた所から先頭（0）へ飛んだときだけ戻す
+   戻す処理がスワイプの惰性にかかると、ゴムのように引っ張り合って見える。迷ったら戻さない */
 let lastSl = 0, fingerDown = false, fingerMoved = false, mouseDown = false, userUntil = 0;
 // 指を離したあとの惰性スクロール中か（スクロールが COAST_GAP 途切れたら終わり）。
-// 0.15秒だと、惰性の終わりぎわや描き直しで知らせが空いたときに「終わった」と見て戻してしまい、iOS と引っ張り合って震えた
+// 画面が一瞬固まると、スクロールの知らせより先に時間切れが来る。時間切れが遅れて来たときや、
+// 知らせがないのに位置が進んでいるときは、まだ流れているとみなして待ち直す
 const COAST_GAP = 300;
 let coasting = false, coastT = 0;
+function coast(tries = 5) {
+  coasting = true; clearTimeout(coastT); const due = performance.now() + COAST_GAP;
+  coastT = setTimeout(() => { if (tries > 0 && (performance.now() - due > 50 || Math.abs(getSL() - lastSl) > 1)) coast(tries - 1); else coasting = false; }, COAST_GAP);
+}
+const stopCoast = () => { clearTimeout(coastT); coasting = false; };
 let reverts = [];                          // 直近で「戻した」時刻（iOS と引っ張り合っていないかの見張り）
-// 書いていない間に戻すのは「先頭（0）へ飛んだ」か「一度に画面の半分以上飛んだ」ときだけ。小さなずれ（惰性の続きなど）は戻さない
-const isJump = (sl, prev) => (Math.abs(sl) < 2 && Math.abs(prev) > 2) || Math.abs(sl - prev) > cv.clientWidth / 2;
+const isJump = (sl, prev) => Math.abs(sl) < 2 && Math.abs(prev) > cv.clientWidth / 2;
 function allowJumpFor(ms) { userUntil = Math.max(userUntil, Date.now() + ms); }
 const userScrolling = () => (fingerDown && fingerMoved) || coasting || mouseDown || Date.now() < userUntil;
-cv.addEventListener('touchstart', () => { fingerDown = true; fingerMoved = false; coasting = false; }, { passive: true });
+// 流れている途中で触れても、惰性はすぐには終わったことにしない（続けてスワイプしたときに引き戻していた）
+cv.addEventListener('touchstart', () => { fingerDown = true; fingerMoved = false; }, { passive: true });
 // つまみでの移動・丸でなぞる選択の間は、指が動いても原稿はスクロールしないので「人のスクロール」にしない
 cv.addEventListener('touchmove', () => { if (fingerDown && !(g && (g.kind === 'drag' || g.kind === 'pick'))) fingerMoved = true; }, { passive: true });
 const fingerUp = () => {
   // 指でスクロールしていたなら、惰性が止まるまでは人の操作として扱う（時間では区切らない）
-  if (fingerMoved) { coasting = true; clearTimeout(coastT); coastT = setTimeout(() => { coasting = false; }, COAST_GAP); }
+  if (fingerMoved) coast();
   fingerDown = false; fingerMoved = false;
 };
 cv.addEventListener('touchend', fingerUp, { passive: true });
@@ -660,7 +697,8 @@ window.addEventListener('pointerup', e => { if (e.pointerType !== 'touch') mouse
 cv.addEventListener('wheel', () => allowJumpFor(400), { passive: true });
 cv.addEventListener('scroll', () => {
   if (!active) return;
-  if (coasting) { clearTimeout(coastT); coastT = setTimeout(() => { coasting = false; }, COAST_GAP); } // 惰性が続いている
+  if (coasting) coast(); // 惰性が続いている
+  if (hold && userScrolling()) hold = null; // 書き終えたあとに人が動かしたら、もう元の位置へは戻さない
   const sl = getSL();
   // 短い間に何度も戻す羽目になったら（iOS と引っ張り合って震える）、戻すのをやめて今の位置を受け入れる
   const fighting = () => { const now = Date.now(); reverts = reverts.filter(t => now - t < 600); if (reverts.length >= 3) { reverts = []; return true; } reverts.push(now); return false; };
@@ -673,7 +711,7 @@ cv.addEventListener('scroll', () => {
     }
   } else if (hold && Date.now() < hold.until && !userScrolling() && Math.abs(sl - hold.v) > 2) {
     if (!fighting()) { putSL(hold.v); return; } // 書き終えた直後の勝手な移動は戻す
-  } else if (!userScrolling() && isJump(sl, lastSl)) { // 人もアプリも動かしていないのに、先頭へ・大きく飛んだ → 戻す
+  } else if (!userScrolling() && isJump(sl, lastSl)) { // 人もアプリも動かしていないのに、先頭へ飛んだ → 戻す
     if (!fighting()) { putSL(lastSl); return; }
   }
   lastSl = sl;
@@ -704,6 +742,7 @@ cv.addEventListener('pointerdown', e => {
   g = { kind: 'tap', i, x: e.clientX, y: e.clientY, mouse: e.pointerType !== 'touch', sl: getSL() };
 });
 function applyPick(j) {
+  if (g.last === j) return; g.last = j; // 同じ枠の上で動いている間は描き直さない
   const lo = Math.min(g.from, j), hi = Math.max(g.from, j); sel = new Set(g.base);
   for (let k = lo; k <= hi; k++) { const id = st.items[k].id; g.on ? sel.add(id) : sel.delete(id); } paintSel();
 }
@@ -733,8 +772,14 @@ window.addEventListener('pointermove', e => {
   g.drop = kind === 'swap' ? { kind, id: it.id } : { kind: 'at', at: kind === 'before' ? i : i + 1 }; b.classList.add('drop-' + kind);
 });
 // iOS は pointerdown を止めてもフォーカスが移ることがあるので touchstart でも止める（pointerup は届くのでポップアップは開く）
-cv.addEventListener('touchstart', e => { if (editing && e.target.closest('.blk.editing .who')) e.preventDefault(); }, { passive: false });
-cv.addEventListener('touchmove', e => { if (g && (g.kind === 'pick' || g.kind === 'drag')) e.preventDefault(); }, { passive: false });
+cv.addEventListener('touchstart', e => {
+  if (editing && e.target.closest('.blk.editing .who')) e.preventDefault();
+  // 「止めるかもしれない touchmove」をいつも付けておくと、ブラウザがスワイプのたびに返事を待って引っかかる。
+  // つまみ・丸に触れたときだけ付ける
+  if (e.target.closest('.grip,.pick')) cv.addEventListener('touchmove', stopScroll, { passive: false });
+}, { passive: false });
+function stopScroll(e) { if (g && (g.kind === 'pick' || g.kind === 'drag')) e.preventDefault(); }
+['touchend', 'touchcancel'].forEach(t => window.addEventListener(t, () => cv.removeEventListener('touchmove', stopScroll), { passive: true }));
 function end(cancel) {
   if (!g) return; const p = g; g = null;
   // 押したまま横にスクロールしたあとで指を離したのは、タップではない（＋やセリフが反応しないように）
