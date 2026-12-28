@@ -1,9 +1,9 @@
 // 原稿の編集画面。docs/tategaki-prototype.html の挙動をもとに、実機確認で変えた点を反映したもの（仕様書 5-2）。
 // 保存は IndexedDB に .txt 形式で、キャラ表は作品フォルダごと。
-import { $, esc, btn, toast, closeLayer, bgClose, spacer, themeButtons } from './ui.js?v=53';
-import { parseDoc, parseBody, serializeDoc, docStats, findCast, findSpeaker, newGuest, pickColor, COLORS, splitParas } from './textfile.js?v=53';
-import * as db from './db.js?v=53';
-import * as sync from './sync.js?v=53';
+import { $, esc, btn, toast, closeLayer, bgClose, spacer, themeButtons } from './ui.js?v=54';
+import { parseDoc, parseBody, serializeDoc, docStats, findCast, findSpeaker, newGuest, pickColor, COLORS, splitParas } from './textfile.js?v=54';
+import * as db from './db.js?v=54';
+import * as sync from './sync.js?v=54';
 
 export const SAMPLE_CAST = [{ id: 'c1', name: '後輩', color: COLORS[1] }, { id: 'c2', name: '先輩', color: COLORS[0] }];
 export const SAMPLE = [
@@ -397,15 +397,31 @@ function openCast() {
 }
 
 /* ---- 出力・変換 ---- */
-let outMode = 'name';
+let outMode = 'name'; // 書き出しの形：name／raw／send（exportText を参照）
 let pgMode = 'range'; // 書き出すページの選び方：range（P〇〜P〇）／pick（1ページだけ）
 // それぞれの項目が何ページ目か（最初の区切りより前にセリフがあれば、そこが P1 で最初の区切りは P2）
 function pagesOf(items) { let pg = items.length && items[0].type !== 'div' ? 1 : 0; return items.map(i => i.type === 'div' ? ++pg : pg); }
 // pages：元の原稿でのページ番号（範囲を絞っても「--- P3」のように元の番号で出す）
-function exportText(withName, items, pages) {
+// mode：name（話者：セリフ）／raw（入力したまま）／send（人に送る）
+function exportText(mode, items, pages) {
   pages = pages || pagesOf(items);
+  if (mode === 'send') return sendText(items, pages);
   // 「入力したまま」はセリフだけ。ページの区切り（--- P〇）は出さない
-  return items.filter(i => withName || i.type !== 'div').map((i, k) => { if (i.type === 'div') return '--- P' + pages[k]; const w = who(i.who); return withName && w ? `${w.name}：${i.text}` : i.text; }).join('\n\n');
+  return items.filter(i => mode === 'name' || i.type !== 'div').map((i, k) => { if (i.type === 'div') return '--- P' + pages[k]; const w = who(i.who); return mode === 'name' && w ? `${w.name}：${i.text}` : i.text; }).join('\n\n');
+}
+// 「人に送る」：LINE やメールにそのまま貼って読める形。
+//  ・ページは【1ページ】の見出し。2ページ目からは前を1行多く空ける
+//  ・セリフの中の改行はそのまま。2行目からは下げない（スマホの LINE は1行16〜20字ほどで折り返すので、下げてそろえても崩れる）
+//  ・話者のない地の文（ト書き・効果音など）は、全角2字下げてセリフと見分ける
+function sendText(items, pages) {
+  const out = [];
+  items.forEach((i, k) => {
+    if (i.type === 'div') { out.push((out.length ? '\n' : '') + `【${pages[k]}ページ】`); return; }
+    const w = who(i.who);
+    if (w) out.push(w.name + '：' + i.text);
+    else out.push(i.text.split('\n').map(l => '　　' + l).join('\n'));
+  });
+  return out.join('\n\n');
 }
 const importText = t => parseBody(t, st.cast, st.guests).map(mk); // 知らない名前はこの回のゲストになる
 // 「、、」「、、、」→「…」は「、」をスペースにするより先にやる（先にスペースになると拾えない）
@@ -434,7 +450,7 @@ function openMenu() {
   $('layer').innerHTML = `<div class="sheet-bg"><div class="sheet" role="dialog" aria-label="出力・変換">
     <div class="row"><h2>出力・変換</h2><span class="sp"></span><span class="scope">${scopeSel ? `選択中の${sel.size}件が対象` : '全体が対象'}</span></div>
     <section><h3>書き出し</h3>
-      <div class="seg" role="group" aria-label="書き出し形式"><button type="button" id="o-name">話者：セリフ</button><button type="button" id="o-raw">入力したまま</button></div>
+      <div class="seg" role="group" aria-label="書き出し形式"><button type="button" id="o-name">話者：セリフ</button><button type="button" id="o-raw">入力したまま</button><button type="button" id="o-send">人に送る</button></div>
       ${rangeHtml}
       <textarea id="o-ta" readonly aria-label="書き出し結果"></textarea>
       <div class="row"><button type="button" class="pri" id="o-copy">コピー</button></div></section>
@@ -454,8 +470,8 @@ function openMenu() {
   </div></div>`;
   themeButtons($('mn-theme'));
   const ta = $('o-ta');
-  const draw = () => { const o = outItems(); ta.value = exportText(outMode === 'name', o.it, o.pg); $('o-name').className = outMode === 'name' ? 'on' : ''; $('o-raw').className = outMode === 'raw' ? 'on' : ''; };
-  $('o-name').onclick = () => { outMode = 'name'; draw(); }; $('o-raw').onclick = () => { outMode = 'raw'; draw(); };
+  const draw = () => { const o = outItems(); ta.value = exportText(outMode, o.it, o.pg); for (const m of ['name', 'raw', 'send']) $('o-' + m).className = outMode === m ? 'on' : ''; };
+  $('o-name').onclick = () => { outMode = 'name'; draw(); }; $('o-raw').onclick = () => { outMode = 'raw'; draw(); }; $('o-send').onclick = () => { outMode = 'send'; draw(); };
   if (useRange) {
     $('o-from').onchange = draw; $('o-to').onchange = draw; $('o-all').onclick = () => { $('o-from').value = firstPg; $('o-to').value = nPg; draw(); };
     const showMode = () => {
